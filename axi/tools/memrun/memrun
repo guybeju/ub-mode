@@ -1,0 +1,294 @@
+#!/usr/bin/env bash
+# memrun - run a command only when enough memory is free, inside its own memory cap.
+#
+# Usage:
+#   memrun <size> [--label <text>] [--timeout <dur>] -- <cmd...>
+#
+# Admission: under an flock on a shared ledger, drop entries whose process is
+# gone, then start only when MemAvailable minus the live reservations minus
+# SAFETY_MARGIN_KIB is at least <size>; otherwise print one waiting line and
+# poll with backoff until it fits or --timeout expires.
+# Cap: the command runs in `systemd-run --user --scope` with MemoryMax=<size>,
+# MemorySwapMax=0 and OOMPolicy=stop, so a runaway stops only its own scope.
+# Exit: the reservation is released on every exit path; the command's exit code
+# passes through; a kill by the run's own cap is reported on stderr.
+# README.md beside this script owns the size guidance, ledger format, and exit codes.
+set -euo pipefail
+
+readonly SAFETY_MARGIN_KIB=$((2 * 1024 * 1024))
+readonly EXIT_USAGE=64
+readonly EXIT_UNAVAILABLE=69
+readonly EXIT_TIMEOUT=75
+readonly BACKOFF_MAX_SECONDS=8
+
+# Test-only seams, documented in README.md: a fake meminfo file and a scratch
+# ledger directory. Nothing else is configurable.
+MEMINFO=${MEMRUN_TEST_MEMINFO:-/proc/meminfo}
+LEDGER_DIR=${MEMRUN_TEST_LEDGER_DIR:-}
+
+SIZE_ARG=
+SIZE_KIB=
+LABEL=
+TIMEOUT_SECONDS=
+LEDGER=
+LOCK_FD=
+SELF_START=
+ADMITTED=0
+CHILD_PID=
+GOT_SIGNAL=
+
+usage() {
+  cat <<'EOF'
+usage: memrun <size> [--label <text>] [--timeout <dur>] -- <cmd...>
+  <size>     memory to reserve and cap, e.g. 512M, 4G, 800000K (suffix required)
+  --label    text shown in the ledger and waiting line (default: the command name)
+  --timeout  give up waiting after <dur>: seconds, or a number with s, m or h
+EOF
+}
+
+die() {
+  local code=$1
+  shift
+  printf 'memrun: %s\n' "$*" >&2
+  exit "$code"
+}
+
+usage_error() {
+  printf 'memrun: %s\n' "$*" >&2
+  usage >&2
+  exit "$EXIT_USAGE"
+}
+
+parse_size() {
+  local value=$1 number unit
+  [[ $value =~ ^([0-9]{1,9})([KMG])$ ]] ||
+    usage_error "size '$value' must be a whole number with a K, M or G suffix, e.g. 4G"
+  number=$((10#${BASH_REMATCH[1]}))
+  unit=${BASH_REMATCH[2]}
+  [ "$number" -gt 0 ] || usage_error "size '$value' must be greater than zero"
+  case "$unit" in
+    K) SIZE_KIB=$number ;;
+    M) SIZE_KIB=$((number * 1024)) ;;
+    G) SIZE_KIB=$((number * 1024 * 1024)) ;;
+  esac
+  SIZE_ARG=$value
+}
+
+parse_timeout() {
+  local value=$1 number
+  [[ $value =~ ^([0-9]{1,9})([smh]?)$ ]] ||
+    usage_error "timeout '$value' must be a whole number of seconds, optionally with s, m or h"
+  number=$((10#${BASH_REMATCH[1]}))
+  case "${BASH_REMATCH[2]}" in
+    m) TIMEOUT_SECONDS=$((number * 60)) ;;
+    h) TIMEOUT_SECONDS=$((number * 3600)) ;;
+    *) TIMEOUT_SECONDS=$number ;;
+  esac
+}
+
+# Sets globals and leaves the command in CMD.
+parse_args() {
+  CMD=()
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --) shift; CMD=("$@"); break ;;
+      -h|--help) usage; exit 0 ;;
+      --label)
+        [ "$#" -ge 2 ] || usage_error "--label needs a value"
+        LABEL=$2; shift 2 ;;
+      --timeout)
+        [ "$#" -ge 2 ] || usage_error "--timeout needs a value"
+        parse_timeout "$2"; shift 2 ;;
+      -*) usage_error "unknown option '$1'" ;;
+      *)
+        [ -z "$SIZE_ARG" ] || usage_error "unexpected argument '$1'; put the command after --"
+        parse_size "$1"; shift ;;
+    esac
+  done
+  [ -n "$SIZE_ARG" ] || usage_error "missing <size>"
+  [ "${#CMD[@]}" -gt 0 ] || usage_error "missing command after --"
+  [ -n "$LABEL" ] || LABEL=${CMD[0]##*/}
+  LABEL=${LABEL//[$'\t\n\r']/ }
+}
+
+human_kib() {
+  awk -v k="$1" 'BEGIN {
+    if (k < 0) { sign = "-"; k = -k } else { sign = "" }
+    if (k >= 1048576) printf "%s%.1fG", sign, k / 1048576
+    else if (k >= 1024) printf "%s%.0fM", sign, k / 1024
+    else printf "%s%dK", sign, k
+  }'
+}
+
+# Sets MEMINFO_KIB to one /proc/meminfo field; exits when it cannot be read.
+read_meminfo() {
+  local field=$1
+  MEMINFO_KIB=$(awk -v f="$field:" '$1 == f { print $2; exit }' "$MEMINFO" 2>/dev/null) ||
+    die "$EXIT_UNAVAILABLE" "cannot read $MEMINFO"
+  [[ $MEMINFO_KIB =~ ^[0-9]+$ ]] || die "$EXIT_UNAVAILABLE" "no $field line in $MEMINFO"
+}
+
+# Prints the kernel start time of a pid, or nothing when the pid is gone.
+start_ticks() {
+  local stat fields
+  stat=$(cat "/proc/$1/stat" 2>/dev/null) || return 0
+  read -ra fields <<<"${stat##*) }"
+  printf '%s\n' "${fields[19]:-}"
+}
+
+setup_ledger() {
+  if [ -z "$LEDGER_DIR" ]; then
+    [ -n "${XDG_RUNTIME_DIR:-}" ] ||
+      die "$EXIT_UNAVAILABLE" "XDG_RUNTIME_DIR is not set; memrun needs a user session"
+    LEDGER_DIR=$XDG_RUNTIME_DIR/memrun
+  fi
+  mkdir -m 700 -- "$LEDGER_DIR" 2>/dev/null || [ -d "$LEDGER_DIR" ] ||
+    die "$EXIT_UNAVAILABLE" "cannot create ledger directory $LEDGER_DIR"
+  LEDGER=$LEDGER_DIR/ledger
+  : >>"$LEDGER"
+  exec {LOCK_FD}>>"$LEDGER_DIR/ledger.lock" ||
+    die "$EXIT_UNAVAILABLE" "cannot open lock file $LEDGER_DIR/ledger.lock"
+  SELF_START=$(start_ticks "$$")
+}
+
+# Rewrites the ledger without dead entries and without this run's own entry;
+# sets LIVE_KIB and LIVE_COUNT. Call with the lock held.
+prune_ledger() {
+  local pid start size since label kept=
+  LIVE_KIB=0
+  LIVE_COUNT=0
+  while IFS=$'\t' read -r pid start size since label; do
+    [[ $pid =~ ^[0-9]+$ && $size =~ ^[0-9]+$ ]] || continue
+    [ "$pid" != "$$" ] || [ "$start" != "$SELF_START" ] || continue
+    [ "$(start_ticks "$pid")" = "$start" ] || continue
+    LIVE_KIB=$((LIVE_KIB + size))
+    LIVE_COUNT=$((LIVE_COUNT + 1))
+    kept+=$pid$'\t'$start$'\t'$size$'\t'$since$'\t'$label$'\n'
+  done <"$LEDGER"
+  printf '%s' "$kept" >"$LEDGER.new"
+  mv -f -- "$LEDGER.new" "$LEDGER"
+}
+
+# One admission attempt under the lock. Sets FREE_KIB, and ADMITTED=1 when it fits.
+try_admit() {
+  flock "$LOCK_FD"
+  prune_ledger
+  read_meminfo MemAvailable
+  AVAILABLE_KIB=$MEMINFO_KIB
+  FREE_KIB=$((AVAILABLE_KIB - LIVE_KIB - SAFETY_MARGIN_KIB))
+  if [ "$FREE_KIB" -ge "$SIZE_KIB" ]; then
+    printf '%s\t%s\t%s\t%s\t%s\n' "$$" "$SELF_START" "$SIZE_KIB" "$(date +%s)" "$LABEL" \
+      >>"$LEDGER"
+    ADMITTED=1
+  fi
+  flock -u "$LOCK_FD"
+}
+
+# shellcheck disable=SC2329 # Invoked by the EXIT trap.
+release() {
+  [ "$ADMITTED" = 1 ] || return 0
+  flock "$LOCK_FD"
+  prune_ledger
+  flock -u "$LOCK_FD"
+  ADMITTED=0
+}
+
+wait_line() {
+  printf '%s %s for %s: %s free = %s available - %s reserved by %s live run(s) - %s margin' \
+    "$1" "$SIZE_ARG" "$LABEL" "$(human_kib "$FREE_KIB")" "$(human_kib "$AVAILABLE_KIB")" \
+    "$(human_kib "$LIVE_KIB")" "$LIVE_COUNT" "$(human_kib "$SAFETY_MARGIN_KIB")"
+}
+
+admit() {
+  local backoff=1 remaining nap
+  read_meminfo MemTotal
+  [ "$SIZE_KIB" -le $((MEMINFO_KIB - SAFETY_MARGIN_KIB)) ] ||
+    usage_error "size $SIZE_ARG can never fit: MemTotal $(human_kib "$MEMINFO_KIB")" \
+      "minus the $(human_kib "$SAFETY_MARGIN_KIB") margin is smaller"
+  try_admit
+  [ "$ADMITTED" = 0 ] || return 0
+  printf 'memrun: %s; polling\n' "$(wait_line "waiting for")" >&2
+  while :; do
+    nap=$backoff
+    if [ -n "$TIMEOUT_SECONDS" ]; then
+      remaining=$((TIMEOUT_SECONDS - SECONDS))
+      [ "$remaining" -gt 0 ] ||
+        die "$EXIT_TIMEOUT" "timed out after ${TIMEOUT_SECONDS}s $(wait_line "waiting for")"
+      [ "$nap" -le "$remaining" ] || nap=$remaining
+    fi
+    sleep "$nap" &
+    wait "$!" || true
+    try_admit
+    [ "$ADMITTED" = 0 ] || return 0
+    [ "$backoff" -ge "$BACKOFF_MAX_SECONDS" ] || backoff=$((backoff * 2))
+  done
+}
+
+# The only place memrun sends a signal: to the child it recorded with $!.
+# shellcheck disable=SC2329 # Invoked by the INT, TERM and HUP traps.
+on_signal() {
+  local name=$1 number=$2
+  if [ -z "$CHILD_PID" ]; then
+    exit $((128 + number))
+  fi
+  GOT_SIGNAL=$number
+  kill -s "$name" "$CHILD_PID" 2>/dev/null || true
+}
+
+# Prints the scope's Result once systemd has settled it, or nothing.
+scope_result() {
+  local unit=$1 tries=0 state
+  while [ "$tries" -lt 30 ]; do
+    state=$(systemctl --user show -p ActiveState --value "$unit" 2>/dev/null) || return 0
+    case "$state" in
+      active|activating|deactivating|reloading) sleep 0.1; tries=$((tries + 1)) ;;
+      *) systemctl --user show -p Result --value "$unit" 2>/dev/null || true; return 0 ;;
+    esac
+  done
+}
+
+run_capped() {
+  local unit rc=0 result
+  unit=memrun-$$-$SELF_START.scope
+  # Async commands of a non-interactive shell ignore INT and QUIT; restore the
+  # defaults so a forwarded Ctrl-C reaches the command.
+  (
+    trap - INT QUIT
+    exec {LOCK_FD}>&-
+    exec systemd-run --user --scope --quiet --expand-environment=no --unit="$unit" \
+      -p MemoryMax="$SIZE_ARG" -p MemorySwapMax=0 -p OOMPolicy=stop -- "${CMD[@]}"
+  ) &
+  CHILD_PID=$!
+  while :; do
+    rc=0
+    # The redirect hides bash's own "Killed" job notice; the cap line below says it plainly.
+    wait "$CHILD_PID" 2>/dev/null || rc=$?
+    [ -e "/proc/$CHILD_PID" ] || break
+  done
+  result=$(scope_result "$unit")
+  if [ "$result" = oom-kill ]; then
+    printf 'memrun: %s was killed by its own memory cap (MemoryMax=%s); exit code %s\n' \
+      "$LABEL" "$SIZE_ARG" "$rc" >&2
+  fi
+  if [ -n "$result" ] && [ "$result" != success ]; then
+    # A failed scope stays loaded until reset; clearing it is cleanup only.
+    systemctl --user reset-failed "$unit" 2>/dev/null || true
+  fi
+  [ -z "$GOT_SIGNAL" ] || exit $((128 + GOT_SIGNAL))
+  exit "$rc"
+}
+
+main() {
+  parse_args "$@"
+  command -v systemd-run >/dev/null ||
+    die "$EXIT_UNAVAILABLE" "systemd-run not found; memrun needs systemd user scopes"
+  setup_ledger
+  trap release EXIT
+  trap 'on_signal INT 2' INT
+  trap 'on_signal TERM 15' TERM
+  trap 'on_signal HUP 1' HUP
+  admit
+  run_capped
+}
+
+main "$@"
