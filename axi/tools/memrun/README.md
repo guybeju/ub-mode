@@ -27,7 +27,7 @@ Install `memrun` as a copy with mode 0755, after checking its sha256 against the
 From the repository root:
 
 ```
-echo "1e20904b15cb59c13dfff715d3dfd535d8b749b99179939c08acf7d01a661cca  axi/tools/memrun/memrun" | sha256sum -c - &&
+echo "b877544ac440b3d3c48d529c9d3ee5d45fbbc44dceaae1b6bb981d11b53e1290  axi/tools/memrun/memrun" | sha256sum -c - &&
   install -m 0755 axi/tools/memrun/memrun ~/.local/bin/memrun
 ```
 
@@ -75,12 +75,13 @@ The command runs under:
 
 ```
 systemd-run --user --scope --quiet --expand-environment=no --unit=memrun-<pid>-<start>.scope \
-  -p MemoryMax=<size> -p MemorySwapMax=0 -p OOMPolicy=stop -- <cmd...>
+  -p MemoryMax=<size> -p MemorySwapMax=0 -p OOMPolicy=stop -p TimeoutStopSec=10 -- <cmd...>
 ```
 
 This needs no sudo when the user manager delegates the memory controller.
 With swap disabled for the scope, a run that outgrows its cap has a process killed by the kernel inside that scope, and `OOMPolicy=stop` then has systemd stop the rest of that scope; nothing outside it is touched.
 The kill can land on a worker fork rather than the command itself; the scope's result still records it, so the cap line still appears.
+`TimeoutStopSec=10` is how long a process in the scope may take to end after SIGTERM before systemd kills it with SIGKILL.
 `--expand-environment=no` keeps systemd from expanding `$VAR` text in the command's arguments.
 
 When the scope ends with systemd's `oom-kill` result, `memrun` prints one line naming the cap, then exits with the command's own exit code:
@@ -94,12 +95,23 @@ A scope that ends in a failed state is cleared with `systemctl --user reset-fail
 ## Exit and signals
 
 `memrun` releases its reservation on every exit path, including a crash of the command and a signal to `memrun` itself.
+Before that it ends what it started, so the memory is free when the reservation goes.
 
-On SIGINT, SIGTERM or SIGHUP, `memrun` forwards the same signal to the one child it started (the pid it recorded with `$!`), waits for that child, releases the reservation, and exits with `128 + signal`.
-It never signals any other process.
+On SIGINT, SIGTERM or SIGHUP, `memrun` forwards the same signal to the one child it started (the pid it recorded with `$!`) and at once stops its own scope with `systemctl --user stop`.
+That also ends processes that moved to a session of their own, such as test workers: systemd sends them SIGTERM, and SIGKILL after 10 seconds.
+When the stop has returned, `memrun` releases the reservation and exits with `128 + signal`.
+A further signal during the stop is forwarded if the child still runs, and does not end `memrun` or release the reservation earlier.
 A signal that arrives while `memrun` is still waiting for admission ends `memrun` at once with `128 + signal`, and the command never starts.
 Ctrl-C in a terminal reaches both `memrun` and the command, so the command sees SIGINT twice.
-When the command exits but leaves descendants running in its scope, `memrun` still releases the reservation while that memory stays in use; `memrun` does not touch those processes.
+
+When the command ends but leaves processes running in its scope, `memrun` gives the scope about 3 seconds to go away by itself, then stops it in the same way and exits with the command's own code.
+
+`memrun` sends a signal to no other process and stops no other unit.
+If its scope is still not down after the stop, `memrun` prints one line and exits anyway; that memory may then still be in use:
+
+```
+memrun: scope memrun-<pid>-<start>.scope is still active after its stop
+```
 
 | Exit code | Meaning |
 | --- | --- |
@@ -122,13 +134,19 @@ The tests use exactly two seams, both test-only and not for any other use:
 - `MEMRUN_TEST_MEMINFO` replaces `/proc/meminfo` with a fake file.
 - `MEMRUN_TEST_LEDGER_DIR` replaces `$XDG_RUNTIME_DIR/memrun` with a scratch directory.
 
-`test/memrun.test.sh` covers every case that sends no signal: admission arithmetic, waiting then starting, `--timeout`, release after exit 0 and after a crash, usage errors, and the real cap.
+Both work only together with the option `--test-seams` before `--`; without it `memrun` ignores them, so a stray variable cannot make a run skip the shared ledger.
+
+`test/memrun.test.sh` covers every case that sends no signal and stops no live scope: admission arithmetic, waiting then starting, `--timeout`, release after exit 0 and after a crash, usage errors, the ignored test variables, the real cap, and, with stub `systemd-run` and `systemctl` programs, when `memrun` stops its scope.
 The two cap cases, one where the command itself is killed and one where only a forked child is, each run one real `systemd-run --user --scope` capped at 32M whose command allocates at most about 96M, so even a broken cap cannot hurt the machine.
 Run it with `bash axi/tools/memrun/test/memrun.test.sh`.
 
-`test/memrun-signal.test.sh` covers release on SIGINT, SIGTERM and SIGHUP, both while the command runs and while `memrun` waits for admission.
-Start it without `--live`: that is a dry run, which logs each signal and pid it would send and sends none.
-Read that log, then run it with `--live`, which sends them.
+`test/memrun-signal.test.sh` covers SIGINT, SIGTERM and SIGHUP, both while the command runs and while `memrun` waits for admission, and the real stop of a scope: a grandchild started with `setsid`, one that ignores SIGTERM, a second signal during the stop, a signal before the scope exists, and a normal end with a process left behind.
+Start it without `--live`: that is a dry run, which logs each signal and each stop it would perform and performs none.
+Read that log, then run it with `--live`, which performs them.
 Every signal goes through one helper that accepts only INT, TERM or HUP, and only a pid the script recorded from `$!` that is still its own child.
+
+Both files start every `memrun` behind `test/systemctl-guard.sh`, or behind the stubs.
+The guard accepts a stop only for the exact scope of a `memrun` the test started, and only when every process in that scope carries the test's marker variable.
+It performs an accepted stop only under `--live`; otherwise it logs it.
 
 Both test files leave their work directory under `${TMPDIR:-/tmp}` and print its path.
