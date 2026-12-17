@@ -9,7 +9,7 @@
 # the signal and pid it would send, the guard logs the stop it would perform, every
 # process ends on its own (bounded `sleep`s and a bounded --timeout), and the case
 # checks the natural exit path. This mode also feeds the guard wrong stop targets and
-# expects it to refuse each one.
+# expects it to refuse each one, and feeds sample texts to the check of bash's notice.
 # With --live it sends the signals and asserts that memrun forwards them to its own
 # child, stops its own scope, only then releases its reservation, and exits 128+signal.
 #
@@ -52,7 +52,9 @@ RECORDED_PIDS=()
 # The command of the leftover cases. It starts a grandchild in a session of its own,
 # which writes its pid to $1 and sleeps $2 seconds. $3 is `obey`, or `ignore` to have
 # both ignore the three signals. $4 is `wait`, or `leave` to exit 5 without waiting.
+# The command writes its own pid to $1.command first.
 LEFTOVER_COMMAND='
+  echo "$$" >"$1.command"
   [ "$3" = obey ] || trap "" INT TERM HUP
   setsid bash -c "echo \"\$\$\" >\"\$1\"; exec sleep \"\$2\"" _ "$1" "$2" &
   [ "$4" = leave ] || { wait; exit 0; }
@@ -73,6 +75,7 @@ start_case() {
   : >"$GUARD_LOG"
   : >"$LEDGER"
   : >"$WORK/child.pid"
+  : >"$WORK/child.pid.command"
   : >"$WORK/memrun.err"
 }
 
@@ -155,11 +158,26 @@ check_guard_log() {
   fi
 }
 
-# Checks the end of a run that got signal number $1.
+# True when file $1 holds one line and nothing else: the notice that memrun's bash prints
+# in the C locale when SIGKILL has ended its child, pid $2. bash pads the pid and the
+# state with spaces, and prints the command on one line as the script spells it.
+only_killed_notice() {
+  local lines rest pattern
+  mapfile -t lines <"$1"
+  [ "${#lines[@]}" = 1 ] || return 1
+  rest=${lines[0]#"$MEMRUN: line "}
+  [ "$rest" != "${lines[0]}" ] || return 1
+  [[ $2 =~ ^[1-9][0-9]*$ ]] || return 1
+  pattern="^[0-9]+: +$2 +Killed +\\( trap - INT QUIT; .* -- \"\\\$\\{CMD\\[@\\]\\}\" \\)\$"
+  [[ $rest =~ $pattern && $rest != *": line "* ]]
+}
+
+# Checks the end of a run that got signal number $1. $2 is the pid of a command that
+# SIGKILL had to end, if any.
 check_signalled_end() {
   if [ "$LIVE" = 1 ]; then
     [ "$RC" = $((128 + $1)) ] || fail "memrun exited $RC, expected $((128 + $1))"
-    check_stopped_in_time
+    check_stopped_in_time "${2:-}"
   else
     [ "$RC" = 0 ] || fail "memrun exited $RC on the natural path; $(cat "$WORK/memrun.err")"
   fi
@@ -167,11 +185,17 @@ check_signalled_end() {
   check_guard_log
 }
 
+# $1 is the pid whose `Killed` notice must be on stderr; without it stderr must be empty.
 check_stopped_in_time() {
-  local state
+  local killed=${1:-} state
   [ $((SECONDS - CASE_START)) -lt "$LIVE_LIMIT_SECONDS" ] ||
     fail "memrun took $((SECONDS - CASE_START)) s to end"
-  [ ! -s "$WORK/memrun.err" ] || fail "unexpected stderr: $(cat "$WORK/memrun.err")"
+  if [ -n "$killed" ]; then
+    only_killed_notice "$WORK/memrun.err" "$killed" ||
+      fail "expected only the Killed notice for pid $killed, saw: $(cat "$WORK/memrun.err")"
+  else
+    [ ! -s "$WORK/memrun.err" ] || fail "unexpected stderr: $(cat "$WORK/memrun.err")"
+  fi
   state=$(systemctl --user show -p ActiveState --value "$EXPECTED_UNIT")
   [ "$state" = inactive ] || fail "$EXPECTED_UNIT is $state after memrun has returned"
 }
@@ -195,9 +219,13 @@ running_case() {
 
 # $3 is `obey` or `ignore`; $4 is the number of signals to send, 2 s apart.
 leftover_case() {
-  local name=$1 number=$2 temper=$3 signals=$4 left
+  local name=$1 number=$2 temper=$3 signals=$4 left killed=
   start_case "$signals x SIG$name, setsid grandchild that would $temper it"
   write_meminfo $((32 * GIB)) $((8 * GIB))
+  if [ "$temper" = ignore ]; then
+    # The notice about the killed command is translated otherwise.
+    local -x LC_ALL=C
+  fi
   start_memrun 1G --label left -- bash -c "$LEFTOVER_COMMAND" _ \
     "$WORK/child.pid" "$LEFTOVER_SECONDS" "$temper" wait
   if ! wait_for '[ -s "$WORK/child.pid" ]'; then
@@ -205,6 +233,12 @@ leftover_case() {
     return 0
   fi
   left=$(cat "$WORK/child.pid")
+  if [ "$temper" = ignore ]; then
+    # memrun's child becomes systemd-run and then the command, all with the same pid.
+    killed=$(cat "$WORK/child.pid.command")
+    [ "$(parent_of "$killed")" = "$MEMRUN_PID" ] ||
+      fail "command pid $killed is not the child of memrun pid $MEMRUN_PID"
+  fi
   send_signal "$name" "$MEMRUN_PID"
   if [ "$signals" = 2 ]; then
     sleep 2
@@ -216,7 +250,7 @@ leftover_case() {
   fi
   wait_memrun "$left"
   ! runs "$left" || fail "grandchild pid $left outlived memrun"
-  check_signalled_end "$number"
+  check_signalled_end "$number" "$killed"
 }
 
 # systemd-run is held back for 2 s and ignores the forwarded signal meanwhile, so the
@@ -297,6 +331,44 @@ guard_cases() {
   refuse_case "$WORK/missing" "no expected unit" "$unit"
 }
 
+# Prints a notice as bash formats it: line number $1, pid $2, state $3.
+sample_notice() {
+  printf '%s: line %s: %5d %-24s%s\n' "$MEMRUN" "$1" "$2" "$3" \
+    '( trap - INT QUIT; exec {LOCK_FD}>&-; exec systemd-run --user -- "${CMD[@]}" )'
+}
+
+# Feeds text $3 to the check for the notice about pid 123; $1 is `accept` or `refuse`,
+# $2 says what the text is.
+notice_case() {
+  local verdict=refuse
+  printf '%s' "$3" >"$WORK/notice"
+  ! only_killed_notice "$WORK/notice" 123 || verdict=accept
+  log "$verdict: $2"
+  [ "$verdict" = "$1" ] || fail "the notice check should $1: $2"
+}
+
+# Dry run only. Nothing is killed there, so this is where the check itself is tested.
+notice_cases() {
+  local nl=$'\n' good
+  start_case "the check accepts only bash's notice about the killed command"
+  good=$(sample_notice 252 123 Killed)
+  notice_case accept "the notice" "$good$nl"
+  notice_case accept "the notice from another line" "$(sample_notice 7 123 Killed)$nl"
+  notice_case refuse "no notice" ""
+  notice_case refuse "two notices" "$good$nl$good$nl"
+  notice_case refuse "two notices on one line" "$good$good$nl"
+  notice_case refuse "a longer pid" "$(sample_notice 252 1234 Killed)$nl"
+  notice_case refuse "a pid that ends the same" "$(sample_notice 252 9123 Killed)$nl"
+  notice_case refuse "state Terminated" "$(sample_notice 252 123 Terminated)$nl"
+  notice_case refuse "state Hangup" "$(sample_notice 252 123 Hangup)$nl"
+  notice_case refuse "a message before the notice" "memrun: other$nl$good$nl"
+  notice_case refuse "a message after the notice" "$good${nl}memrun: other$nl"
+  notice_case refuse "a message on the same line" "$good memrun: other$nl"
+  notice_case refuse "an empty line after the notice" "$good$nl$nl"
+  notice_case refuse "only another message" "memrun: other$nl"
+  notice_case refuse "a notice from another program" "other${good#"$MEMRUN"}$nl"
+}
+
 waiting_case() {
   start_case "SIGTERM while waiting for admission"
   write_meminfo $((32 * GIB)) $((5 * GIB / 2))
@@ -320,7 +392,10 @@ waiting_case() {
 
 mkdir -p "$MEMRUN_TEST_LEDGER_DIR"
 setup_guard "$WORK" "$MODE"
-[ "$LIVE" = 1 ] || guard_cases
+if [ "$LIVE" = 0 ]; then
+  guard_cases
+  notice_cases
+fi
 running_case TERM 15
 running_case INT 2
 running_case HUP 1
