@@ -10,8 +10,9 @@
 # poll with backoff until it fits or --timeout expires.
 # Cap: the command runs in `systemd-run --user --scope` with MemoryMax=<size>,
 # MemorySwapMax=0 and OOMPolicy=stop, so a runaway stops only its own scope.
-# Exit: the reservation is released on every exit path; the command's exit code
-# passes through; a kill by the run's own cap is reported on stderr.
+# Exit: after a signal, or when the command leaves processes behind, the run's own
+# scope is stopped first. The reservation is released on every exit path; the
+# command's exit code passes through; a kill by the run's own cap is reported on stderr.
 # README.md beside this script owns the size guidance, ledger format, and exit codes.
 set -euo pipefail
 
@@ -20,11 +21,16 @@ readonly EXIT_USAGE=64
 readonly EXIT_UNAVAILABLE=69
 readonly EXIT_TIMEOUT=75
 readonly BACKOFF_MAX_SECONDS=8
+# systemd sends SIGKILL this long after the SIGTERM of a stop.
+readonly STOP_TIMEOUT_SECONDS=10
+# Time for systemd to give up on both the SIGTERM and the SIGKILL, and some slack.
+readonly STOP_WAIT_SECONDS=$((2 * STOP_TIMEOUT_SECONDS + 5))
+# A systemctl client that ends too early leaves the scope active; ask again this often.
+readonly STOP_MAX_ASKS=5
 
-# Test-only seams, documented in README.md: a fake meminfo file and a scratch
-# ledger directory. Nothing else is configurable.
-MEMINFO=${MEMRUN_TEST_MEMINFO:-/proc/meminfo}
-LEDGER_DIR=${MEMRUN_TEST_LEDGER_DIR:-}
+# Only --test-seams, documented in README.md, replaces these two.
+MEMINFO=/proc/meminfo
+LEDGER_DIR=
 
 SIZE_ARG=
 SIZE_KIB=
@@ -34,8 +40,11 @@ LEDGER=
 LOCK_FD=
 SELF_START=
 ADMITTED=0
+UNIT=
 CHILD_PID=
 GOT_SIGNAL=
+STOPPING=0
+SCOPE_STATE=
 
 usage() {
   cat <<'EOF'
@@ -99,6 +108,10 @@ parse_args() {
       --timeout)
         [ "$#" -ge 2 ] || usage_error "--timeout needs a value"
         parse_timeout "$2"; shift 2 ;;
+      --test-seams)
+        MEMINFO=${MEMRUN_TEST_MEMINFO:-$MEMINFO}
+        LEDGER_DIR=${MEMRUN_TEST_LEDGER_DIR:-}
+        shift ;;
       -*) usage_error "unknown option '$1'" ;;
       *)
         [ -z "$SIZE_ARG" ] || usage_error "unexpected argument '$1'; put the command after --"
@@ -224,56 +237,123 @@ admit() {
   done
 }
 
-# The only place memrun sends a signal: to the child it recorded with $!.
-# shellcheck disable=SC2329 # Invoked by the INT, TERM and HUP traps.
-on_signal() {
-  local name=$1 number=$2
-  if [ -z "$CHILD_PID" ]; then
-    exit $((128 + number))
-  fi
-  GOT_SIGNAL=$number
-  kill -s "$name" "$CHILD_PID" 2>/dev/null || true
+# True until bash has reaped the recorded child; a process that reuses the pid has
+# another parent. Builtins only, so a Ctrl-C cannot end the check itself.
+child_lives() {
+  local stat fields
+  read -r stat 2>/dev/null <"/proc/$CHILD_PID/stat" || return 1
+  read -ra fields <<<"${stat##*) }"
+  [ "${fields[1]:-}" = "$$" ]
 }
 
-# Prints the scope's Result once systemd has settled it, or nothing.
-scope_result() {
-  local unit=$1 tries=0 state
-  while [ "$tries" -lt 30 ]; do
-    state=$(systemctl --user show -p ActiveState --value "$unit" 2>/dev/null) || return 0
-    case "$state" in
-      active|activating|deactivating|reloading) sleep 0.1; tries=$((tries + 1)) ;;
-      *) systemctl --user show -p Result --value "$unit" 2>/dev/null || true; return 0 ;;
+# Sets SCOPE_STATE; empty when the query failed, for example ended by a Ctrl-C.
+read_scope_state() {
+  SCOPE_STATE=$(systemctl --user show -p ActiveState --value "$UNIT" 2>/dev/null) ||
+    SCOPE_STATE=
+}
+
+# Stops this run's own scope; fails when it is not down in the end. Only ActiveState
+# decides: a second Ctrl-C ends the systemctl client while systemd goes on stopping.
+stop_scope() {
+  local asks=0 deadline=$((SECONDS + STOP_WAIT_SECONDS))
+  while [ "$SECONDS" -lt "$deadline" ]; do
+    read_scope_state
+    case "$SCOPE_STATE" in
+      inactive|failed) return 0 ;;
+      active|activating)
+        [ "$asks" -lt "$STOP_MAX_ASKS" ] || return 1
+        asks=$((asks + 1))
+        systemctl --user stop "$UNIT" 2>/dev/null || true ;;
+      *) sleep 0.1 || true ;;
     esac
   done
+  return 1
 }
 
-run_capped() {
-  local unit rc=0 result
-  unit=memrun-$$-$SELF_START.scope
-  # Async commands of a non-interactive shell ignore INT and QUIT; restore the
-  # defaults so a forwarded Ctrl-C reaches the command.
-  (
-    trap - INT QUIT
-    exec {LOCK_FD}>&-
-    exec systemd-run --user --scope --quiet --expand-environment=no --unit="$unit" \
-      -p MemoryMax="$SIZE_ARG" -p MemorySwapMax=0 -p OOMPolicy=stop -- "${CMD[@]}"
-  ) &
-  CHILD_PID=$!
-  while :; do
-    rc=0
-    # The redirect hides bash's own "Killed" job notice; the cap line below says it plainly.
-    wait "$CHILD_PID" 2>/dev/null || rc=$?
-    [ -e "/proc/$CHILD_PID" ] || break
+# Passes the signal on to the child, then stops the scope until the child is reaped:
+# a stop that comes before systemd has registered the scope finds no unit.
+# The only place memrun sends a signal: to the child it recorded with $!.
+end_run() {
+  ! child_lives || kill -s "$GOT_SIGNAL" "$CHILD_PID" 2>/dev/null || true
+  # A further signal during the stop is only passed on.
+  [ "$STOPPING" = 0 ] || return 0
+  STOPPING=1
+  while child_lives; do
+    stop_scope || return 0
+    sleep 0.1 || true
   done
-  result=$(scope_result "$unit")
+}
+
+# Ends the run from inside the trap, so that a signal just before `wait` is not lost.
+# shellcheck disable=SC2329 # Invoked by the INT, TERM and HUP traps.
+on_signal() {
+  [ -n "$UNIT" ] || exit $((128 + $1))
+  GOT_SIGNAL=$1
+  # Without a recorded child, run_capped itself goes on to stop the scope.
+  [ -z "$CHILD_PID" ] || end_run
+}
+
+# True when the scope outlives its command. A scope without leftovers goes away by
+# itself a moment after the command, so it gets about 3 s.
+has_leftovers() {
+  local tries=0
+  while [ "$tries" -lt 30 ]; do
+    read_scope_state
+    case "$SCOPE_STATE" in
+      inactive|failed) return 1 ;;
+    esac
+    sleep 0.1 || true
+    tries=$((tries + 1))
+  done
+  [ -n "$SCOPE_STATE" ]
+}
+
+# After the child is reaped: leaves nothing running in the scope, or says so.
+end_scope() {
+  if [ -n "$GOT_SIGNAL" ] || has_leftovers; then
+    stop_scope ||
+      printf 'memrun: scope %s is still %s after its stop\n' "$UNIT" "${SCOPE_STATE:-unknown}" >&2
+  fi
+}
+
+# Reports a kill by the cap; $1 is the command's exit code.
+report_result() {
+  local rc=$1 result
+  result=$(systemctl --user show -p Result --value "$UNIT" 2>/dev/null) || result=
   if [ "$result" = oom-kill ]; then
     printf 'memrun: %s was killed by its own memory cap (MemoryMax=%s); exit code %s\n' \
       "$LABEL" "$SIZE_ARG" "$rc" >&2
   fi
   if [ -n "$result" ] && [ "$result" != success ]; then
     # A failed scope stays loaded until reset; clearing it is cleanup only.
-    systemctl --user reset-failed "$unit" 2>/dev/null || true
+    systemctl --user reset-failed "$UNIT" 2>/dev/null || true
   fi
+}
+
+run_capped() {
+  local rc=0
+  UNIT=memrun-$$-$SELF_START.scope
+  # Async commands of a non-interactive shell ignore INT and QUIT; restore the
+  # defaults so a forwarded Ctrl-C reaches the command.
+  (
+    trap - INT QUIT
+    exec {LOCK_FD}>&-
+    exec systemd-run --user --scope --quiet --expand-environment=no --unit="$UNIT" \
+      -p MemoryMax="$SIZE_ARG" -p MemorySwapMax=0 -p OOMPolicy=stop \
+      -p TimeoutStopSec="$STOP_TIMEOUT_SECONDS" -- "${CMD[@]}"
+  ) &
+  CHILD_PID=$!
+  # A signal may have come before the pid was recorded.
+  [ -z "$GOT_SIGNAL" ] || end_run
+  while [ "$STOPPING" = 0 ]; do
+    rc=0
+    # The redirect hides bash's own "Killed" job notice; the cap line below says it plainly.
+    wait "$CHILD_PID" 2>/dev/null || rc=$?
+    child_lives || break
+  done
+  CHILD_PID=
+  end_scope
+  report_result "$rc"
   [ -z "$GOT_SIGNAL" ] || exit $((128 + GOT_SIGNAL))
   exit "$rc"
 }
@@ -284,9 +364,9 @@ main() {
     die "$EXIT_UNAVAILABLE" "systemd-run not found; memrun needs systemd user scopes"
   setup_ledger
   trap release EXIT
-  trap 'on_signal INT 2' INT
-  trap 'on_signal TERM 15' TERM
-  trap 'on_signal HUP 1' HUP
+  trap 'on_signal 2' INT
+  trap 'on_signal 15' TERM
+  trap 'on_signal 1' HUP
   admit
   run_capped
 }
