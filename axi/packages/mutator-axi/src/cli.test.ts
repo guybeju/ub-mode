@@ -1,6 +1,7 @@
 import {
   chmodSync,
   cpSync,
+  existsSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -175,6 +176,44 @@ describe("run", () => {
     );
     expect(out).toContain("gate: fail");
   });
+
+  it("passes the line list through as given", async () => {
+    const root = sampleProject();
+    const tool = stubTool('echo "$@" > args.txt');
+    const { exitCode } = await run(
+      ["run", "src/demo/board.py", "--mutate-all", "--lines", "12,7,340"],
+      root,
+      tool,
+    );
+    expect(exitCode).toBe(0);
+    expect(readFileSync(join(root, "args.txt"), "utf8")).toBe(
+      "src/demo/board.py --mutate-all --lines 12,7,340\n",
+    );
+  });
+
+  it("refuses --lines without a value before the tool starts", async () => {
+    const root = sampleProject();
+    const tool = stubTool('echo "$@" > args.txt');
+    const { out, exitCode } = await run(["run", "src/demo/board.py", "--lines"], root, tool);
+    expect(exitCode).toBe(2);
+    expect(out).toContain("code: VALIDATION_ERROR");
+    expect(out).toContain("--lines needs a value");
+    expect(existsSync(join(root, "args.txt"))).toBe(false);
+  });
+
+  it.each(["\uff13", "0", "3-9", "12,7,", "12, 7", ""])(
+    "refuses the line list '%s' before the tool starts",
+    async (lines) => {
+      const root = sampleProject();
+      const tool = stubTool('echo "$@" > args.txt');
+      const argv = ["run", "src/demo/board.py", `--lines=${lines}`];
+      const { out, exitCode } = await run(argv, root, tool);
+      expect(exitCode).toBe(2);
+      expect(out).toContain("code: VALIDATION_ERROR");
+      expect(out).toContain("--lines must be line numbers from 1 up, separated by single commas");
+      expect(existsSync(join(root, "args.txt"))).toBe(false);
+    },
+  );
 
   it("reports failing baseline tests as their own error", async () => {
     const tool = stubTool("echo 'baseline tests failed' >&2; exit 2");
