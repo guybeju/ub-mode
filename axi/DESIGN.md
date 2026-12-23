@@ -22,8 +22,8 @@ by Robert C. Martin: crapper, dryer, mutator.
      `list [--over N] [--fields ...]`. Default threshold CRAP 10.
    - `dryer-axi` | `run [paths..] [--changed] [--threshold N] [--min-lines N]` |
      `list [--threshold N]`. Default threshold 0.8.
-   - `mutator-axi` | `run <path> [--changed] [--mutate-all] [--max-workers N]` |
-     `list [--survived|--uncovered]`. Gate: zero survivors.
+   - `mutator-axi` | `run <path> [--changed] [--mutate-all] [--lines N,N,...]
+     [--max-workers N]` | `list [--survived|--uncovered]`. Gate: zero survivors.
    - All: `-v/--version` fast path, per-subcommand `--help`, unknown flag exits 2.
 8. Exit codes follow AXI: 0 when the analysis ran (gate pass or fail is stated in the
    output), 1 error, 2 usage error. A CI gate that needs a non-zero exit is not served yet.

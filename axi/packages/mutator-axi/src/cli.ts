@@ -27,6 +27,7 @@ const BIN = "mutator-axi";
 const HOME_LIMIT = 10;
 const BASELINE_FAILED = 2;
 const SURVIVORS_FOUND = 3;
+const LINE_LIST = /^[1-9][0-9]*(,[1-9][0-9]*)*$/;
 
 const MUTATOR: Wrapped = {
   bin: BIN,
@@ -52,6 +53,7 @@ const RUN_SPEC: FlagSpec = {
   flags: {
     "--changed": { kind: "boolean" },
     "--mutate-all": { kind: "boolean" },
+    "--lines": { kind: "string" },
     "--max-workers": { kind: "number" },
   },
   positionals: "many",
@@ -71,6 +73,7 @@ const HELP: Record<string, Output> = {
     flags: {
       "--changed": "only files with git additions or edits",
       "--mutate-all": "rerun killed mutants too",
+      "--lines N,N,...": "only mutations on these source lines",
       "--max-workers N": "parallel workers, default one per core",
     },
     examples: [`${BIN} run src/demo/board.py`, `${BIN} run --changed`],
@@ -203,11 +206,22 @@ function list(deps: CliDeps, args: string[]): Output {
   return { survivors: rows.length > 0 ? rows : "0 surviving mutants" };
 }
 
+function checkedLines(lines: string): string {
+  if (LINE_LIST.test(lines)) return lines;
+  throw new AxiError(
+    `--lines must be line numbers from 1 up, separated by single commas, got "${lines}"`,
+    "VALIDATION_ERROR",
+    [`Write it like \`${BIN} run <file> --lines 12,7,340\``],
+  );
+}
+
 async function run(deps: CliDeps, args: string[]): Promise<Output> {
   const { flags, positionals } = parseFlags(args, RUN_SPEC);
   const toolArgs = [...positionals];
   if (flags["--changed"]) toolArgs.push("--changed");
   if (flags["--mutate-all"]) toolArgs.push("--mutate-all");
+  const lines = flags["--lines"];
+  if (lines !== undefined) toolArgs.push("--lines", checkedLines(String(lines)));
   const workers = flags["--max-workers"];
   if (workers !== undefined) toolArgs.push("--max-workers", String(workers));
   const exitCode = await runWrapped(MUTATOR, deps, {

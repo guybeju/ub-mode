@@ -24,6 +24,7 @@ description: Run mutator (mutation testing against the project's tests) and summ
 flags:
   "--changed": only files with git additions or edits
   "--mutate-all": rerun killed mutants too
+  "--lines N,N,...": only mutations on these source lines
   "--max-workers N": "parallel workers, default one per core"
 examples[2]: mutator-axi run src/demo/board.py,mutator-axi run --changed
 ```
